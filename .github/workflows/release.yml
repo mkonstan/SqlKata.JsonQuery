@@ -8,6 +8,9 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write # OIDC token for NuGet Trusted Publishing
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -32,9 +35,18 @@ jobs:
           name: nupkg
           path: artifacts/*nupkg
 
+      # Trusted Publishing: exchange the GitHub OIDC token for a 1-hour NuGet API key.
+      # Requires a nuget.org Trusted Publishing policy (owner mkonstan, repo
+      # SqlKata.JsonQuery, workflow release.yml) and the NUGET_USER repo variable.
+      - name: NuGet login (OIDC)
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to NuGet
         run: >
           dotnet nuget push "artifacts/*.nupkg"
           --source https://api.nuget.org/v3/index.json
-          --api-key ${{ secrets.NUGET_API_KEY }}
+          --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           --skip-duplicate
