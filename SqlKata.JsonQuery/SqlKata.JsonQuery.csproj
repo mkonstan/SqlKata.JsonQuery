@@ -26,9 +26,7 @@
 
   <ItemGroup>
     <PackageReference Include="SqlKata" />
-    <!-- SourceLink needs a git remote to map commits; the CI condition keeps local
-         builds warning-free before the public remote exists. -->
-    <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="all" Condition="'$(GITHUB_ACTIONS)' == 'true'" />
+    <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="all" />
   </ItemGroup>
 
 </Project>
