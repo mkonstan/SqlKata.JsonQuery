@@ -13,7 +13,7 @@ The library validates *semantics* (columns, capabilities, types, operators) but 
 the *shape* of a payload. The primary consumer is an MCP server whose payloads are authored by a
 prompt-injectable LLM; today that consumer — and every future consumer — must hand-roll structural
 guards. The guards belong here, as validation-layer rejects in the existing typed-error teaching
-style. This is a tracked pre-ship item for the Pzena.MCP D40 migration ("deferred structural
+style. This is a tracked pre-ship item for LLM-facing consumers ("deferred structural
 limits: in-list cap, `limit` upper bound, filter/group/aggregate counts").
 
 ## Research Findings
@@ -52,8 +52,8 @@ Findings 1–3 change the design materially; all verified against the 0.1.0 sour
 4. **`limit` semantics vs. output economics.** `limit` up to `int.MaxValue` is accepted today
    (`InvalidLimit` covers only `< 1`; the generated schema advertises `maximum: 2147483647`). But
    the library is construction-only — an oversized `limit` costs nothing at *construction*; it is
-   an *execution* concern, and the known consumer already enforces output policy via a
-   `ToDatasetCountQuery` COUNT probe (detail 1,000 / aggregate 5,000 row caps, consumer-side).
+   an *execution* concern, and consumers typically enforce output policy via a
+   `ToDatasetCountQuery` COUNT probe with their own row caps (consumer-side).
    This drives the `MaxLimit` default recommendation below.
 
 5. **Dividing line confirmed:** the library bounds **input shape** (what a hostile payload can make
@@ -242,14 +242,14 @@ reject even though the deduped list would be 1 entry. The teaching message repor
 
 1. **`MaxLimit` default: `null` (recommended) vs. a number.** My case: the lib is
    construction-only; an oversized `limit` costs nothing until execution, and output economics are
-   consumer policy (the Pzena consumer's COUNT probe already owns this). A numeric lib default
+   consumer policy (a consumer's COUNT-probe/fail-fast layer already owns this). A numeric lib default
    would be arbitrary for every other consumer. Counter-case: "safe-by-default" then has a hole a
    reviewer might expect covered. Ruling needed.
 2. **`MaxJsonLength` inclusion** — the closest this proposal gets to the WAF line. Kept because it
    is the only pre-parse guard and costs one comparison; drop it if you judge transport caps
    sufficient.
 3. **Default magnitudes** (65,536 / 8 / 50 / 100) — sanity-check against the Sharadar calibration
-   set and the Pzena vHoldings payloads before freezing.
+   set and representative consumer payloads before freezing.
 4. **Behavior break at 0.2.0** — two-arg `WithJsonQuery` starts enforcing `Default`; any 0.1.0
    payload within the defaults is unaffected, but this must headline the release notes.
 5. **Enum append** — CS8509 in consumer exhaustive switches; release-notes item, not a design
@@ -267,9 +267,9 @@ var limits = new JsonQueryLimits
     MaxLimit = 5_000,           // null (default) = consumer owns output size
 };
 
-var query = new Query("MCP.vHoldings")
-    .WhereIn("account_code", accounts)          // trusted seed — bypasses limits by design
-    .Where("prt_date", "=", resolved)
+var query = new Query("reporting.vPortfolioHoldings")
+    .WhereIn("portfolio_code", portfolios)      // trusted seed — bypasses limits by design
+    .Where("position_date", "=", resolved)
     .WithJsonQuery(json, columns, limits);      // 2-arg overload == JsonQueryLimits.Default
 
 var schema = JsonQuerySchema.Create(columns, limits);  // model sees maxItems / maximum
