@@ -2,7 +2,8 @@
 
   <PropertyGroup>
     <PackageId>SqlKata.JsonQuery</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
+    <PackageReleaseNotes>0.2.0 behavior change: WithJsonQuery(json, columns) now enforces JsonQueryLimits.Default (payload length 65536, filter depth 8, filter conditions 50, in-list size 100; no limit ceiling). Pass JsonQueryLimits.None via the new WithJsonQuery(json, columns, limits) overload to restore 0.1.0 acceptance. Adds JsonQueryLimits, JsonQuerySchema.Create(columns, limits), JsonQueryErrorCode.StructuralLimitExceeded (appended; exhaustive switches over JsonQueryErrorCode need a new arm), and JsonQueryException.Detail.</PackageReleaseNotes>
     <Authors>SqlKata.JsonQuery</Authors>
     <Copyright>Copyright (c) 2026 SqlKata.JsonQuery</Copyright>
     <Description>Turns a constrained JSON SELECT message into a validated SqlKata query over one backend-owned table or view, so AI tools and other remote callers can request data without sending SQL. Independent community package; not affiliated with the SqlKata project.</Description>

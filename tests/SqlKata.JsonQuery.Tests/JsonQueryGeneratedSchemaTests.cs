@@ -203,7 +203,8 @@ public sealed class JsonQueryGeneratedSchemaTests
             Assert.False(clause["items"]!.GetValue<bool>());
         }
 
-        Assert.Null(properties["filters"]!["maxItems"]);
+        // Enabled filters carry the structural condition cap instead of the disabled 0.
+        Assert.Equal(50, properties["filters"]!["maxItems"]!.GetValue<int>());
     }
 
     [Fact]
@@ -254,6 +255,7 @@ public sealed class JsonQueryGeneratedSchemaTests
             JsonQuerySchema.Create(Columns).GetRawText(),
             JsonQuerySchema.Create(Columns).GetRawText());
         Assert.Throws<ArgumentNullException>(() => JsonQuerySchema.Create(null!));
+        Assert.Throws<ArgumentNullException>(() => JsonQuerySchema.Create(Columns, null!));
     }
 
     [Fact]
@@ -265,8 +267,86 @@ public sealed class JsonQueryGeneratedSchemaTests
         Assert.Equal(int.MaxValue, limit["maximum"]!.GetValue<int>());
     }
 
+    [Fact]
+    public void Create_SurfacesDefaultStructuralLimits()
+    {
+        var schema = CreateSchema(Columns);
+        var properties = Properties(schema);
+        var definitions = schema["$defs"]!.AsObject();
+
+        Assert.Equal(50, properties["filters"]!["maxItems"]!.GetValue<int>());
+        Assert.Equal(int.MaxValue, properties["limit"]!["maximum"]!.GetValue<int>());
+        Assert.Equal(
+            100,
+            ValueSchemaFor(BranchForColumn(FilterBranches(schema), "market_value"), "in")
+                ["maxItems"]!.GetValue<int>());
+        Assert.Equal(
+            "At most 50 conditions total across all groups; groups nest at most 8 levels.",
+            definitions["filter_node"]!["description"]!.GetValue<string>());
+
+        foreach (var token in new[] { "and", "or" })
+        {
+            Assert.Equal(
+                50,
+                definitions[$"{token}_group"]!["properties"]![token]!["maxItems"]!.GetValue<int>());
+        }
+    }
+
+    [Fact]
+    public void Create_SurfacesConfiguredStructuralLimits()
+    {
+        var limits = new JsonQueryLimits
+        {
+            MaxFilterDepth = 2,
+            MaxFilterConditions = 5,
+            MaxInValues = 7,
+            MaxLimit = 500,
+        };
+
+        var schema = CreateSchema(Columns, limits);
+        var properties = Properties(schema);
+        var definitions = schema["$defs"]!.AsObject();
+
+        Assert.Equal(500, properties["limit"]!["maximum"]!.GetValue<int>());
+        Assert.Equal(5, properties["filters"]!["maxItems"]!.GetValue<int>());
+        Assert.Equal(
+            7,
+            ValueSchemaFor(BranchForColumn(FilterBranches(schema), "market_value"), "in")
+                ["maxItems"]!.GetValue<int>());
+        Assert.Equal(
+            "At most 5 conditions total across all groups; groups nest at most 2 levels.",
+            definitions["filter_node"]!["description"]!.GetValue<string>());
+        Assert.Equal(
+            5,
+            definitions["and_group"]!["properties"]!["and"]!["maxItems"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Create_DepthZeroPrunesTheGroupGrammar()
+    {
+        var schema = CreateSchema(Columns, new JsonQueryLimits { MaxFilterDepth = 0 });
+        var definitions = schema["$defs"]!.AsObject();
+
+        Assert.False(definitions.ContainsKey("and_group"));
+        Assert.False(definitions.ContainsKey("or_group"));
+
+        var filterNode = definitions["filter_node"]!.AsObject();
+        Assert.Equal("#/$defs/filter", filterNode["$ref"]!.GetValue<string>());
+        Assert.Null(filterNode["oneOf"]);
+        Assert.Contains(
+            "not permitted",
+            filterNode["description"]!.GetValue<string>(),
+            StringComparison.Ordinal);
+        Assert.Equal(
+            "#/$defs/filter_node",
+            Properties(schema)["filters"]!["items"]!["$ref"]!.GetValue<string>());
+    }
+
     private static JsonObject CreateSchema(QueryColumns columns) =>
         JsonNode.Parse(JsonQuerySchema.Create(columns).GetRawText())!.AsObject();
+
+    private static JsonObject CreateSchema(QueryColumns columns, JsonQueryLimits limits) =>
+        JsonNode.Parse(JsonQuerySchema.Create(columns, limits).GetRawText())!.AsObject();
 
     private static JsonObject Properties(JsonObject schema) => schema["properties"]!.AsObject();
 

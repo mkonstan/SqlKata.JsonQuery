@@ -12,13 +12,25 @@ internal static class JsonQueryDeserializer
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
-    internal static JsonQueryRequestDto Deserialize(string json)
+    internal static JsonQueryRequestDto Deserialize(string json) =>
+        Deserialize(json, JsonQueryLimits.Default);
+
+    internal static JsonQueryRequestDto Deserialize(string json, JsonQueryLimits limits)
     {
         ArgumentNullException.ThrowIfNull(json);
 
         if (string.IsNullOrWhiteSpace(json))
         {
             throw InvalidJson();
+        }
+
+        // The only pre-parse guard: everything else needs a parsed document, but payload
+        // length can and should reject before the parser spends any CPU.
+        if (json.Length > limits.MaxJsonLength)
+        {
+            throw StructuralLimit(
+                "$",
+                $"{json.Length} characters exceed the payload limit of {limits.MaxJsonLength}");
         }
 
         JsonQueryWireRequestDto request;
@@ -35,10 +47,10 @@ internal static class JsonQueryDeserializer
             throw InvalidJson();
         }
 
-        return ParseRequest(request);
+        return ParseRequest(request, limits);
     }
 
-    private static JsonQueryRequestDto ParseRequest(JsonQueryWireRequestDto request)
+    private static JsonQueryRequestDto ParseRequest(JsonQueryWireRequestDto request, JsonQueryLimits limits)
     {
         RequireList(request.Select, "select");
         RequireList(request.GroupBy, "group_by");
@@ -48,8 +60,9 @@ internal static class JsonQueryDeserializer
             throw InvalidStructure("filters");
         }
 
+        var budget = new FilterShapeBudget(limits);
         var filters = request.Filters
-            .Select((filter, index) => ParseFilterNode(filter, $"filters[{index}]"))
+            .Select((filter, index) => ParseFilterNode(filter, $"filters[{index}]", budget, depth: 0))
             .ToArray();
 
         if (request.Aggregates is null)
@@ -95,7 +108,11 @@ internal static class JsonQueryDeserializer
             request.Limit);
     }
 
-    private static JsonQueryFilterNodeDto ParseFilterNode(JsonElement element, string path)
+    private static JsonQueryFilterNodeDto ParseFilterNode(
+        JsonElement element,
+        string path,
+        FilterShapeBudget budget,
+        int depth)
     {
         if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
         {
@@ -121,6 +138,14 @@ internal static class JsonQueryDeserializer
             var itemsElement = hasAnd ? andItems : orItems;
             var itemsPath = $"{path}.{token}";
 
+            // Rejecting on entry caps the parser's own recursion work along with the SQL shape.
+            if (depth == budget.MaxDepth)
+            {
+                throw StructuralLimit(
+                    itemsPath,
+                    $"nesting depth {depth + 1} exceeds the filter depth limit of {budget.MaxDepth}");
+            }
+
             foreach (var property in element.EnumerateObject())
             {
                 if (property.Name != token)
@@ -136,10 +161,18 @@ internal static class JsonQueryDeserializer
 
             var items = itemsElement
                 .EnumerateArray()
-                .Select((item, index) => ParseFilterNode(item, $"{itemsPath}[{index}]"))
+                .Select((item, index) => ParseFilterNode(item, $"{itemsPath}[{index}]", budget, depth + 1))
                 .ToArray();
 
             return new JsonQueryLogicalFilterDto(op, items);
+        }
+
+        var conditions = budget.CountCondition();
+        if (conditions > budget.MaxConditions)
+        {
+            throw StructuralLimit(
+                path,
+                $"{conditions} conditions exceed the filter condition limit of {budget.MaxConditions}");
         }
 
         foreach (var property in element.EnumerateObject())
@@ -282,4 +315,20 @@ internal static class JsonQueryDeserializer
 
     private static JsonQueryException InvalidStructure(string path) =>
         new(JsonQueryErrorCode.InvalidStructure, path);
+
+    private static JsonQueryException StructuralLimit(string path, string detail) =>
+        new(JsonQueryErrorCode.StructuralLimitExceeded, path, detail);
+
+    // Depth is positional and travels as a parameter; the condition count is a single total
+    // across the whole tree, so it needs one mutable counter threaded through the recursion.
+    private sealed class FilterShapeBudget(JsonQueryLimits limits)
+    {
+        private int _conditions;
+
+        internal int MaxDepth => limits.MaxFilterDepth;
+
+        internal int MaxConditions => limits.MaxFilterConditions;
+
+        internal int CountCondition() => ++_conditions;
+    }
 }

@@ -99,7 +99,18 @@ If the user asks for a field or operation absent from the schema, do not invent 
 Return the smallest valid query that preserves the user's intent. If no valid query can
 preserve it, signal through the surrounding tool protocol that the operation is
 unavailable; do not emit a fabricated JSON query.
+
+The backend also enforces structural bounds: total payload size, filter group nesting
+depth, total filter condition count, in-list size, and optionally a maximum limit. The
+supplied schema surfaces the active bounds. Stay well inside them; prefer the smallest
+filter tree that expresses the intent.
 ```
+
+The structural bounds come from `JsonQueryLimits`. Generate the schema with the same
+limits instance the endpoint validates with, so the model sees exactly what runtime
+enforces. Setting `MaxFilterDepth = 0` is a useful conservative mode for simple tools:
+the schema then omits `and`/`or` groups entirely and only flat AND-of-conditions
+filters validate.
 
 ### 4. Calibration examples
 
@@ -275,6 +286,10 @@ Return model-actionable errors as a small structured object derived from
 was detected at the request root; rebuild the complete payload from the supplied schema
 instead of attempting a local edit.
 
+For `StructuralLimitExceeded`, forward `JsonQueryException.Detail` as a `detail` member
+(for example `512 values exceed the in limit of 100`). Without it the model knows only
+that something was too big, not by how much.
+
 Recommended repair routes:
 
 | Error code | Model repair |
@@ -289,6 +304,7 @@ Recommended repair routes:
 | `InvalidOrderTarget` | In summary mode, order by a group output or generated aggregate alias. |
 | `DuplicateReference` | Remove the duplicate canonical field/output. |
 | `InvalidLimit` | Use an integer greater than zero or omit the limit. |
+| `StructuralLimitExceeded` | Reshape the reported part smaller — fewer conditions, shallower groups, a shorter list, a lower limit. Do not retry bigger; `detail` states the actual and allowed values. |
 
 Do not send invalid seed, database, timeout, authorization, or connectivity failures back
 to the model as if changing JSON could repair them.

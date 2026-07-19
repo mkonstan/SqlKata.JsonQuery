@@ -545,15 +545,95 @@ public sealed class JsonQuerySemanticValidatorTests
         Assert.Equal("limit", exception.Path);
     }
 
+    [Fact]
+    public void MembershipListAtMaxInValues_IsAccepted()
+    {
+        var query = Validate(MembershipList(Enumerable.Range(1, 100)));
+
+        Assert.Equal(
+            100,
+            Assert.IsType<ValidatedJsonFilter>(Assert.Single(query.Filters)).Values.Count);
+    }
+
+    [Fact]
+    public void MembershipListOverMaxInValues_RejectsWithActualVersusAllowed()
+    {
+        var exception = ValidateFails(MembershipList(Enumerable.Range(1, 101)));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[0].value", exception.Path);
+        Assert.Contains("101", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("100", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MembershipListCounting_IsPreDeduplication()
+    {
+        // 101 copies of one value reject even though the deduplicated list would be a
+        // single entry; counting post-dedup would let duplicates burn full coercion cost.
+        var exception = ValidateFails(MembershipList(Enumerable.Repeat(1, 101)));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[0].value", exception.Path);
+        Assert.Contains("101", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("100", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LimitAtMaxLimit_IsAccepted()
+    {
+        var limits = new JsonQueryLimits { MaxLimit = 500 };
+
+        var query = Validate("""{ "limit": 500 }""", Columns, limits);
+
+        Assert.Equal(500, query.Limit);
+    }
+
+    [Fact]
+    public void LimitOverMaxLimit_RejectsWithActualVersusAllowed()
+    {
+        var limits = new JsonQueryLimits { MaxLimit = 500 };
+
+        var exception = ValidateFails("""{ "limit": 501 }""", Columns, limits);
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("limit", exception.Path);
+        Assert.Contains("501", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("500", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NullMaxLimit_AcceptsTheFullRepresentableRange()
+    {
+        var query = Validate($$"""{ "limit": {{int.MaxValue}} }""");
+
+        Assert.Equal(int.MaxValue, query.Limit);
+    }
+
+    private static string MembershipList(IEnumerable<int> values) =>
+        $$"""{ "filters": [{ "col": "Market_Value", "op": "in", "value": [{{string.Join(",", values)}}] }] }""";
+
     private static ValidatedJsonQuery Validate(string json) =>
         Validate(json, Columns);
 
     private static ValidatedJsonQuery Validate(string json, QueryColumns columns) =>
         JsonQuerySemanticValidator.Validate(JsonQueryDeserializer.Deserialize(json), columns);
 
+    private static ValidatedJsonQuery Validate(string json, QueryColumns columns, JsonQueryLimits limits) =>
+        JsonQuerySemanticValidator.Validate(
+            JsonQueryDeserializer.Deserialize(json, limits),
+            columns,
+            limits);
+
     private static JsonQueryException ValidateFails(string json) =>
         Assert.Throws<JsonQueryException>(() => Validate(json));
 
     private static JsonQueryException ValidateFails(string json, QueryColumns columns) =>
         Assert.Throws<JsonQueryException>(() => Validate(json, columns));
+
+    private static JsonQueryException ValidateFails(
+        string json,
+        QueryColumns columns,
+        JsonQueryLimits limits) =>
+        Assert.Throws<JsonQueryException>(() => Validate(json, columns, limits));
 }

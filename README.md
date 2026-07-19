@@ -270,7 +270,15 @@ It enforces:
 - a strict SELECT-only JSON vocabulary;
 - no caller raw SQL, aliases, joins, subqueries, relation names, or expressions;
 - non-raw SqlKata composition and compiler-controlled values;
-- strict unknown-property, duplicate-property, value-shape, and clause validation.
+- strict unknown-property, duplicate-property, value-shape, and clause validation;
+- safe-by-default structural limits on payload shape.
+
+Structural limits are on by default: `WithJsonQuery(json, columns)` enforces
+`JsonQueryLimits.Default`, bounding payload length, filter nesting depth, total filter
+conditions, and `in`/`not_in` list size, with an optional `limit` ceiling. Payloads past
+a bound reject with `StructuralLimitExceeded` and an actual-versus-allowed `Detail`.
+Pass a custom `JsonQueryLimits` to adjust the bounds, or `JsonQueryLimits.None` to lift
+them for trusted callers.
 
 The returned `SqlKata.Query` is mutable. After `WithJsonQuery` returns, do not append
 caller-controlled raw SQL, identifiers, expressions, or other unvalidated clauses.

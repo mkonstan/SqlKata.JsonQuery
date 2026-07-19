@@ -327,6 +327,33 @@ public sealed class JsonQueryExtensionsTests
         Assert.Throws<ArgumentNullException>(() => JsonQueryExtensions.WithJsonQuery(null!, "{}", Columns));
         Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery(null!, Columns));
         Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery("{}", null!));
+        Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery("{}", Columns, null!));
+    }
+
+    [Fact]
+    public void TwoArgumentOverload_EnforcesDefaultStructuralLimits()
+    {
+        // Pins the 0.2.0 behavior change: without an explicit JsonQueryLimits argument the
+        // safe defaults apply, so a 101-value membership list rejects.
+        var exception = Assert.Throws<JsonQueryException>(
+            () => new Query("dbo.Holdings").WithJsonQuery(OversizedMembershipJson, Columns));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[0].value", exception.Path);
+        Assert.NotNull(exception.Detail);
+    }
+
+    [Fact]
+    public void ThreeArgumentOverloadWithNone_RestoresUnlimitedAcceptance()
+    {
+        var compiled = Compiler.Compile(
+            new Query("dbo.Holdings").WithJsonQuery(
+                OversizedMembershipJson,
+                Columns,
+                JsonQueryLimits.None));
+
+        Assert.Contains("[Market_Value] IN", compiled.Sql, StringComparison.Ordinal);
+        Assert.Equal(101, BindingValues(compiled).Length);
     }
 
     [Fact]
@@ -403,6 +430,11 @@ public sealed class JsonQueryExtensionsTests
         var exception = Assert.Throws<ArgumentException>(() => write.ToDatasetCountQuery());
         Assert.Equal("query", exception.ParamName);
     }
+
+    private static readonly string OversizedMembershipJson =
+        $$"""
+        { "filters": [{ "col": "Market_Value", "op": "in", "value": [{{string.Join(",", Enumerable.Range(1, 101))}}] }] }
+        """;
 
     private static object?[] BindingValues(SqlResult result) =>
         result.NamedBindings.Values.Cast<object?>().ToArray();
