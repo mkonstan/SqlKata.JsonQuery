@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build
+        run: dotnet build SqlKata.JsonQuery.sln -c Release
+
+      # Live SQL Server tests self-skip unless SQLKATA_JSONQUERY_LIVE_CONNECTION /
+      # SQLKATA_JSONQUERY_SHARADAR_CONNECTION are set; CI needs no secrets.
+      - name: Test
+        run: dotnet test SqlKata.JsonQuery.sln -c Release --no-build
+
+      - name: Format check
+        run: dotnet format SqlKata.JsonQuery.sln --verify-no-changes
+
+      # Pack is release validation only; publishing is a separate manual step.
+      - name: Pack
+        run: dotnet pack SqlKata.JsonQuery/SqlKata.JsonQuery.csproj -c Release -o artifacts
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nupkg-${{ matrix.os }}
+          path: artifacts/*nupkg
