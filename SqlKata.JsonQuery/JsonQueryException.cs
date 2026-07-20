@@ -38,6 +38,9 @@ public enum JsonQueryErrorCode
 
     /// <summary>The requested limit is less than one.</summary>
     InvalidLimit,
+
+    /// <summary>A structural limit configured by the backend was exceeded.</summary>
+    StructuralLimitExceeded,
 }
 
 /// <summary>
@@ -53,8 +56,27 @@ public sealed class JsonQueryException : Exception
         Path = path;
     }
 
+    internal JsonQueryException(JsonQueryErrorCode code, string path, string detail)
+        : base($"JSON query failed with {code} at {path}: {detail}.")
+    {
+        Code = code;
+        Path = path;
+        Detail = detail;
+    }
+
     /// <summary>Gets the stable rejection category.</summary>
     public JsonQueryErrorCode Code { get; }
+
+    /// <summary>
+    /// Gets the actual-versus-allowed detail for <see cref="JsonQueryErrorCode.StructuralLimitExceeded"/>
+    /// rejections, for example <c>512 values exceed the in limit of 100</c>.
+    /// <see langword="null"/> for every other code.
+    /// </summary>
+    /// <remarks>
+    /// A typed property rather than message-only text so consumers that regenerate prose
+    /// from <see cref="Code"/> and <see cref="Path"/> do not lose the numbers.
+    /// </remarks>
+    public string? Detail { get; }
 
     /// <summary>
     /// Gets the best available structural path to the invalid part of the JSON request.

@@ -29,9 +29,21 @@ public sealed class QueryColumns
     }
 }
 
+public sealed record JsonQueryLimits
+{
+    public static JsonQueryLimits Default { get; }
+    public static JsonQueryLimits None { get; }
+    public int MaxJsonLength { get; init; }
+    public int MaxFilterDepth { get; init; }
+    public int MaxFilterConditions { get; init; }
+    public int MaxInValues { get; init; }
+    public int? MaxLimit { get; init; }
+}
+
 public static class JsonQuerySchema
 {
     public static JsonElement Create(QueryColumns columns);
+    public static JsonElement Create(QueryColumns columns, JsonQueryLimits limits);
 }
 
 public static class JsonQueryExtensions
@@ -40,6 +52,29 @@ public static class JsonQueryExtensions
         this SqlKata.Query query,
         string json,
         QueryColumns columns);
+    public static SqlKata.Query WithJsonQuery(
+        this SqlKata.Query query,
+        string json,
+        QueryColumns columns,
+        JsonQueryLimits limits);
+    public static SqlKata.Query WithJsonQuery(
+        this SqlKata.Query query,
+        JsonElement json,
+        QueryColumns columns);
+    public static SqlKata.Query WithJsonQuery(
+        this SqlKata.Query query,
+        JsonElement json,
+        QueryColumns columns,
+        JsonQueryLimits limits);
+    public static SqlKata.Query WithJsonQuery(
+        this SqlKata.Query query,
+        JsonDocument json,
+        QueryColumns columns);
+    public static SqlKata.Query WithJsonQuery(
+        this SqlKata.Query query,
+        JsonDocument json,
+        QueryColumns columns,
+        JsonQueryLimits limits);
 }
 
 public static class DatasetCountExtensions
@@ -53,6 +88,7 @@ public sealed class JsonQueryException : Exception
 {
     public JsonQueryErrorCode Code { get; }
     public string Path { get; }
+    public string? Detail { get; }
 }
 ```
 
@@ -79,12 +115,12 @@ Use explicit capabilities when a field is controlled by trusted application inpu
 ```csharp
 var columns = QueryColumns.CreateBuilder()
     .Text("account_code", QueryCapability.Select)
-    .Date("position_date", QueryCapability.Select | QueryCapability.Sort)
-    .Number("market_value")
+    .Date("order_date", QueryCapability.Select | QueryCapability.Sort)
+    .Number("order_total")
     .Build();
 ```
 
-Here JSON may select `account_code` and `position_date`, but cannot filter them.
+Here JSON may select `account_code` and `order_date`, but cannot filter them.
 
 ## QueryColumns
 
@@ -121,21 +157,81 @@ functions.
 JSON `null` is not a scalar value. Use `is_null` or `is_not_null` without a `value`
 member.
 
+## JsonQueryLimits
+
+`JsonQueryLimits` bounds the structural shape of a caller payload. It is backend
+configuration, never caller input. Since 0.2.0, every `WithJsonQuery` overload without an
+explicit limits argument enforces `JsonQueryLimits.Default`; `JsonQueryLimits.None` is the
+explicit trusted-caller opt-out that restores the pre-0.2.0 unlimited behavior.
+
+| Property | Bounds | Default | Valid range |
+|---|---|---|---|
+| `MaxJsonLength` | Payload length in characters, checked before parsing (string input only) | 65,536 | ≥ 1 |
+| `MaxFilterDepth` | Nesting depth of `and`/`or` filter groups; `0` means flat filters with no groups | 8 | 0–30 |
+| `MaxFilterConditions` | Total leaf conditions across the whole filter tree | 50 | ≥ 1 |
+| `MaxInValues` | Raw array length of one `in`/`not_in` value, counted before deduplication | 100 | ≥ 1 |
+| `MaxLimit` | Upper bound for the JSON `limit` member; `null` means unbounded | `null` | `null` or ≥ 1 |
+
+```csharp
+var limits = new JsonQueryLimits
+{
+    MaxInValues = 250,   // override one bound; the others stay at Default
+    MaxLimit = 5_000,    // null (default) leaves output size to the consumer
+};
+
+var query = seed.WithJsonQuery(json, columns, limits);
+var schema = JsonQuerySchema.Create(columns, limits);
+```
+
+Notes:
+
+- Out-of-range configuration throws `ArgumentOutOfRangeException` at initialization.
+  Misconfigured limits are a programmer error, not caller input, so they never surface as
+  `JsonQueryException`.
+- `MaxFilterDepth` has a hard ceiling of 30 even under `None`. System.Text.Json's default
+  parse depth of 64 admits at most ~30 nested groups, so larger values would advertise
+  grammar the string path can never parse.
+- `MaxInValues` counts the raw array before deduplication, deliberately: counting after
+  would let a payload stuff the array with duplicates and still burn full coercion cost.
+  150 copies of one value therefore reject even though they deduplicate to one entry.
+- `MaxJsonLength` applies to string input only. The `JsonElement`/`JsonDocument` overloads
+  receive already-parsed input, so there is no string to measure and the parse cost this
+  limit pre-empts has already been paid by the caller; payload-size defense on those paths
+  is a transport concern.
+- `MaxLimit` defaults to unbounded because an oversized `limit` costs nothing at
+  construction; output size is consumer execution policy. The grammar floor `limit >= 1`
+  remains `InvalidLimit`.
+- Violations reject with `JsonQueryErrorCode.StructuralLimitExceeded`, the offending
+  structural `Path`, and a `Detail` string carrying the actual and allowed values.
+
 ## JsonQuerySchema.Create
 
 ```csharp
 JsonElement schema = JsonQuerySchema.Create(columns);
+JsonElement boundedSchema = JsonQuerySchema.Create(columns, limits);
 ```
 
 Returns a Draft 2020-12 JSON Schema derived from the same `QueryColumns` contract used
-at runtime. It projects:
+at runtime. The one-argument overload reflects `JsonQueryLimits.Default`; pass the same
+limits to `Create` and `WithJsonQuery` so schema and validator cannot disagree. It
+projects:
 
 - clause-specific column enums;
 - capability restrictions;
 - physical-type-specific operators and value shapes;
 - valid aggregate function and column combinations;
 - direct sort targets and potential generated aggregate aliases;
-- the recursive AND/OR filter grammar.
+- the recursive AND/OR filter grammar;
+- the active structural limits: `limit.maximum` reflects `MaxLimit`, membership values get
+  `maxItems` from `MaxInValues`, and filter arrays get `maxItems` from
+  `MaxFilterConditions`.
+
+The filter-array `maxItems` values are an over-approximation — JSON Schema cannot count
+leaves across a recursive tree — so the exact rule ("at most N conditions total across all
+groups; groups nest at most D levels") appears as prose in the `filter_node` description.
+When `MaxFilterDepth` is `0`, the `and_group`/`or_group` definitions are omitted and
+`filter_node` collapses to the bare condition grammar, so the schema never advertises
+groups the validator would reject.
 
 The schema is model and client guidance. It is not executed as an authorization or
 runtime validation layer. `WithJsonQuery` remains authoritative and enforces
@@ -149,18 +245,43 @@ model needs to know the fields available for one concrete tool or endpoint.
 
 ```csharp
 Query result = seed.WithJsonQuery(json, columns);
+Query bounded = seed.WithJsonQuery(json, columns, limits);
 ```
 
 Processing order:
 
-1. Strictly deserialize the JSON.
-2. Validate and canonicalize it against `QueryColumns`.
+1. Strictly deserialize the JSON, enforcing the structural limits.
+2. Validate and canonicalize it against `QueryColumns`, enforcing the remaining limits.
 3. Validate the trusted seed query shape.
 4. Clone the seed.
 5. Apply the validated filters, projection, grouping, aggregates, ordering, and limit.
 6. Return the clone.
 
-The input seed is not mutated, including when validation fails.
+The input seed is not mutated, including when validation fails. Overloads without a
+limits argument enforce `JsonQueryLimits.Default`.
+
+### Already-parsed input
+
+```csharp
+Query fromElement = seed.WithJsonQuery(element, columns, limits);   // JsonElement
+Query fromDocument = seed.WithJsonQuery(document, columns, limits); // JsonDocument
+```
+
+The `JsonElement` overloads accept an already-parsed object root and run the identical
+post-parse pipeline: for any payload within the parser's limits, the string and element
+paths produce identical results and identical `JsonQueryException` code, path, and detail.
+Differences from the string path:
+
+- `MaxJsonLength` does not apply — there is no string to measure, and the parse cost it
+  pre-empts has already been paid by the caller.
+- A `default(JsonElement)` or non-object root rejects as `InvalidJson` at `$`.
+- Raw document depth beyond 64 levels rejects as `InvalidJson` at `$` regardless of
+  limits, mirroring the string path's parser guard. This bound is a safety property of
+  the library, not configuration.
+
+The `JsonDocument` overloads read `RootElement` and delegate to the element path. The
+library only reads the document and never disposes it; the caller retains ownership and
+must keep it undisposed for the duration of the call.
 
 ### Accepted seed
 
@@ -228,8 +349,11 @@ Wire rules:
 - An omitted `order_by.dir` defaults to `asc`.
 - There is no NOT, raw SQL, relation, join, HAVING, distinct, offset, expression, or
   caller-defined alias.
-- `limit` must be an `Int32` greater than zero. The library defines no separate
-  configurable maximum below the `Int32` representation limit.
+- `limit` must be an `Int32` greater than zero. A backend may additionally cap it through
+  `JsonQueryLimits.MaxLimit`; the default leaves it unbounded because output size is
+  consumer execution policy.
+- Structural shape is additionally bounded by the active `JsonQueryLimits` (payload
+  length, group nesting depth, total conditions, in-list size).
 
 An empty object is valid. In detail mode, an omitted or empty `select` chooses every
 Select-capable configured column in declaration order. It never emits `SELECT *`.
@@ -308,8 +432,12 @@ validation; call it on the final trusted runnable query.
 
 ## JsonQueryException
 
-Invalid caller JSON throws `JsonQueryException` with a stable error `Code` and the best
-available structural `Path`.
+Invalid caller JSON throws `JsonQueryException` with a stable error `Code`, the best
+available structural `Path`, and — for `StructuralLimitExceeded` only — a `Detail` string
+carrying the actual and allowed values (for example
+`512 values exceed the in limit of 100`). `Detail` is `null` for every other code, and is
+a typed property so consumers that regenerate prose from `Code` and `Path` do not lose
+the numbers.
 
 Paths use zero-based array indexes and dotted members, for example
 `filters[0].or[1].and[0].value`. Deserializer-level failures may report `$`, which denotes
@@ -332,6 +460,11 @@ query identifier values such as `col`, `op`, `fn`, and `dir` are not echoed.
 | `InvalidOrderTarget` | Group/aggregate ordering names a non-output target. |
 | `DuplicateReference` | A canonical field or generated output is referenced more than once where uniqueness is required. |
 | `InvalidLimit` | Limit is less than one. |
+| `StructuralLimitExceeded` | A structural limit configured by the backend was exceeded; `Detail` reports the actual and allowed values. |
+
+`StructuralLimitExceeded` was appended in 0.2.0. Appending an enum member is
+binary-compatible, but consumer `switch` expressions without a discard arm raise CS8509
+until the new arm is added.
 
 Example:
 

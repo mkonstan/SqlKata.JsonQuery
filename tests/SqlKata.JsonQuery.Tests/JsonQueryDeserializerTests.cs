@@ -234,4 +234,155 @@ public sealed class JsonQueryDeserializerTests
     {
         Assert.Throws<ArgumentNullException>(() => JsonQueryDeserializer.Deserialize(null!));
     }
+
+    [Fact]
+    public void NonLimitRejects_CarryNoDetail()
+    {
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize("{ not json }"));
+
+        Assert.Equal(JsonQueryErrorCode.InvalidJson, exception.Code);
+        Assert.Null(exception.Detail);
+    }
+
+    [Fact]
+    public void PayloadOverMaxJsonLength_IsRejectedBeforeParsing()
+    {
+        var limits = new JsonQueryLimits { MaxJsonLength = 10 };
+
+        // Malformed on purpose: a parse would throw InvalidJson, so getting the limit
+        // reject proves the length check runs before the parser spends any work.
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(new string('{', 50), limits));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("$", exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("50", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("10", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PayloadAtMaxJsonLength_IsAccepted()
+    {
+        var json = "{}" + new string(' ', 98);
+        var limits = new JsonQueryLimits { MaxJsonLength = 100 };
+
+        var request = JsonQueryDeserializer.Deserialize(json, limits);
+
+        Assert.Empty(request.Filters);
+    }
+
+    [Fact]
+    public void FilterGroupsAtMaxFilterDepth_AreAccepted()
+    {
+        var request = JsonQueryDeserializer.Deserialize(NestedGroupJson(8));
+
+        Assert.Single(request.Filters);
+    }
+
+    [Fact]
+    public void FilterGroupsPastMaxFilterDepth_AreRejectedAtTheGroupPath()
+    {
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(NestedGroupJson(9)));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal(
+            "filters[0]" + string.Concat(Enumerable.Repeat(".and[0]", 8)) + ".and",
+            exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("9", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("8", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DepthZero_RejectsAnyGroup()
+    {
+        var limits = new JsonQueryLimits { MaxFilterDepth = 0 };
+
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(NestedGroupJson(1), limits));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[0].and", exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("1", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("0", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FlatConditionsAtMaxFilterConditions_AreAccepted()
+    {
+        var request = JsonQueryDeserializer.Deserialize(FlatConditionsJson(50));
+
+        Assert.Equal(50, request.Filters.Count);
+    }
+
+    [Fact]
+    public void FlatConditionsPastMaxFilterConditions_AreRejectedAtTheFirstOverCapLeaf()
+    {
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(FlatConditionsJson(51)));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[50]", exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("51", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("50", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ConditionsDistributedAcrossGroups_CountTowardTheSameCap()
+    {
+        Assert.NotNull(JsonQueryDeserializer.Deserialize(DistributedConditionsJson(25, 25, 0)));
+
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(DistributedConditionsJson(25, 25, 1)));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[2]", exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("51", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("50", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StjParseSeam_UnderNoneLimits_StillRejectsThirtyOneGroupsAsInvalidJson()
+    {
+        // Documents the known boundary: 31 nested groups exceed System.Text.Json's default
+        // parse depth of 64 (each group costs two document levels), so even under None the
+        // string path lands safely as InvalidJson at $ before any teaching path runs.
+        Assert.NotNull(JsonQueryDeserializer.Deserialize(NestedGroupJson(30), JsonQueryLimits.None));
+
+        var exception = Assert.Throws<JsonQueryException>(
+            () => JsonQueryDeserializer.Deserialize(NestedGroupJson(31), JsonQueryLimits.None));
+
+        Assert.Equal(JsonQueryErrorCode.InvalidJson, exception.Code);
+        Assert.Equal("$", exception.Path);
+    }
+
+    private static string NestedGroupJson(int groups) =>
+        "{\"filters\":["
+        + string.Concat(Enumerable.Repeat("{\"and\":[", groups))
+        + "{\"col\":\"x\",\"op\":\"eq\",\"value\":1}"
+        + string.Concat(Enumerable.Repeat("]}", groups))
+        + "]}";
+
+    private static string FlatConditionsJson(int count) =>
+        "{\"filters\":["
+        + string.Join(",", Enumerable.Repeat("{\"col\":\"x\",\"op\":\"eq\",\"value\":1}", count))
+        + "]}";
+
+    private static string DistributedConditionsJson(int andLeaves, int orLeaves, int flatLeaves)
+    {
+        var leaf = "{\"col\":\"x\",\"op\":\"eq\",\"value\":1}";
+        var nodes = new List<string>
+        {
+            "{\"and\":[" + string.Join(",", Enumerable.Repeat(leaf, andLeaves)) + "]}",
+            "{\"or\":[" + string.Join(",", Enumerable.Repeat(leaf, orLeaves)) + "]}",
+        };
+        nodes.AddRange(Enumerable.Repeat(leaf, flatLeaves));
+        return "{\"filters\":[" + string.Join(",", nodes) + "]}";
+    }
 }

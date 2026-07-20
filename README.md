@@ -73,18 +73,18 @@ using SqlKata.JsonQuery;
 
 var columns = QueryColumns.CreateBuilder()
     .Text("account_code", QueryCapability.Select)
-    .Date("position_date", QueryCapability.Select | QueryCapability.Sort)
-    .Text("security_id")
+    .Date("order_date", QueryCapability.Select | QueryCapability.Sort)
+    .Text("order_id")
     .Text(
-        "security_name",
+        "product_name",
         QueryCapability.Select | QueryCapability.Filter | QueryCapability.Sort)
     .Text(
-        "sector",
+        "region",
         QueryCapability.Select | QueryCapability.Filter |
         QueryCapability.Group | QueryCapability.Sort)
-    .Number("market_value")
+    .Number("order_total")
     .Number(
-        "weight",
+        "quantity",
         QueryCapability.Select | QueryCapability.Filter |
         QueryCapability.Sort | QueryCapability.Aggregate)
     .Bool("is_active", QueryCapability.Select | QueryCapability.Filter)
@@ -93,7 +93,7 @@ var columns = QueryColumns.CreateBuilder()
 
 The one-argument column methods default to `QueryCapability.All`. Use explicit
 capabilities for backend-owned fields. In this example, JSON may select but cannot
-filter `account_code` or `position_date`; trusted tool parameters own those predicates.
+filter `account_code` or `order_date`; trusted tool parameters own those predicates.
 
 Configured names are database identifiers and are emitted verbatim. This is not an ORM
 mapping layer.
@@ -116,17 +116,17 @@ only the columns and operations permitted by `columns`.
 
 ```json
 {
-  "select": ["security_id", "security_name", "sector", "market_value", "weight"],
+  "select": ["order_id", "product_name", "region", "order_total", "quantity"],
   "filters": [
-    { "col": "market_value", "op": "gt", "value": 1000000 },
+    { "col": "order_total", "op": "gt", "value": 1000 },
     {
       "or": [
-        { "col": "sector", "op": "eq", "value": "Technology" },
-        { "col": "weight", "op": "gte", "value": 0.02 }
+        { "col": "region", "op": "eq", "value": "EMEA" },
+        { "col": "quantity", "op": "gte", "value": 100 }
       ]
     }
   ],
-  "order_by": [{ "col": "market_value", "dir": "desc" }]
+  "order_by": [{ "col": "order_total", "dir": "desc" }]
 }
 ```
 
@@ -141,9 +141,9 @@ using SqlKata.JsonQuery;
 string[] accounts = ["A100", "A200"];
 var effectiveDate = new DateTime(2025, 3, 31);
 
-var seed = new Query("reporting.vPortfolioHoldings")
+var seed = new Query("reporting.vOrderSummary")
     .WhereIn("account_code", accounts)
-    .Where("position_date", effectiveDate);
+    .Where("order_date", effectiveDate);
 
 Query query = seed.WithJsonQuery(json, columns);
 ```
@@ -177,26 +177,26 @@ expected to work but are not yet covered by tests.
 
 ```json
 {
-  "group_by": ["sector"],
+  "group_by": ["region"],
   "aggregates": [
-    { "fn": "sum", "col": "market_value" },
-    { "fn": "count", "col": "security_id" }
+    { "fn": "sum", "col": "order_total" },
+    { "fn": "count", "col": "order_id" }
   ],
-  "order_by": [{ "col": "sum_market_value", "dir": "desc" }]
+  "order_by": [{ "col": "sum_order_total", "dir": "desc" }]
 }
 ```
 
 Aggregate aliases are deterministic: `{function}_{canonicalColumn}`. For the configured
-lowercase names above, the aliases are `sum_market_value` and `count_security_id`.
+lowercase names above, the aliases are `sum_order_total` and `count_order_id`.
 
 ### Inclusive date range
 
 When the tool owns the date range, keep it outside JSON:
 
 ```csharp
-var seed = new Query("reporting.vPortfolioHoldings")
+var seed = new Query("reporting.vOrderSummary")
     .WhereIn("account_code", accounts)
-    .WhereBetween("position_date", startDate, endDate);
+    .WhereBetween("order_date", startDate, endDate);
 
 var query = seed.WithJsonQuery(json, columns);
 ```
@@ -207,16 +207,16 @@ An as-of request is two operations. Resolve the latest available date within tru
 scope, then query that exact date:
 
 ```csharp
-var resolver = new Query("reporting.vPortfolioHoldings")
+var resolver = new Query("reporting.vOrderSummary")
     .WhereIn("account_code", accounts)
-    .Where("position_date", "<=", requestedAsOf)
-    .AsMax("position_date");
+    .Where("order_date", "<=", requestedAsOf)
+    .AsMax("order_date");
 
 // Compile and execute resolver in the consumer to obtain effectiveDate.
 
-var detail = new Query("reporting.vPortfolioHoldings")
+var detail = new Query("reporting.vOrderSummary")
     .WhereIn("account_code", accounts)
-    .Where("position_date", effectiveDate)
+    .Where("order_date", effectiveDate)
     .WithJsonQuery(json, columns);
 ```
 
@@ -270,7 +270,16 @@ It enforces:
 - a strict SELECT-only JSON vocabulary;
 - no caller raw SQL, aliases, joins, subqueries, relation names, or expressions;
 - non-raw SqlKata composition and compiler-controlled values;
-- strict unknown-property, duplicate-property, value-shape, and clause validation.
+- strict unknown-property, duplicate-property, value-shape, and clause validation;
+- safe-by-default structural limits on payload shape.
+
+Structural limits are enforced by default since 0.2.0: `WithJsonQuery` applies
+`JsonQueryLimits.Default`, bounding payload length, filter-group nesting depth, total
+filter conditions, and `in`-list size, with an optional ceiling for `limit`. Violations
+reject with the teaching code `StructuralLimitExceeded`, the offending path, and an
+actual-versus-allowed detail. Pass a custom `JsonQueryLimits` to tune the bounds — the
+generated schema surfaces the active values to the model — or `JsonQueryLimits.None` to
+restore the previous unlimited behavior for trusted callers.
 
 The returned `SqlKata.Query` is mutable. After `WithJsonQuery` returns, do not append
 caller-controlled raw SQL, identifiers, expressions, or other unvalidated clauses.

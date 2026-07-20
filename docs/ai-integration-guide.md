@@ -58,10 +58,10 @@ Give the model four artifacts for each query-capable tool or endpoint.
 Describe meaning and grain in domain terms:
 
 ```text
-Relation: Portfolio holdings snapshot
-One row: One security position in one account on one available position date.
-Backend scope: The requested accounts and effective position date are already applied.
-Important semantics: market_value is base-currency value; weight is a decimal fraction.
+Relation: Order summary snapshot
+One row: One order in one account on one available order date.
+Backend scope: The requested accounts and effective order date are already applied.
+Important semantics: order_total is base-currency value; quantity is a unit count.
 ```
 
 Do not expose joins, physical source tables, indexes, or internal keys unless the model
@@ -99,7 +99,19 @@ If the user asks for a field or operation absent from the schema, do not invent 
 Return the smallest valid query that preserves the user's intent. If no valid query can
 preserve it, signal through the surrounding tool protocol that the operation is
 unavailable; do not emit a fabricated JSON query.
+
+The backend enforces structural bounds: total filter conditions, and/or group nesting
+depth, in-list length, and payload size. The active values appear in the supplied schema
+as maxItems, limit.maximum, and the filter_node description. Stay within them; a request
+that needs more conditions or values than the bounds allow should be narrowed, not
+enlarged.
 ```
+
+The bounds come from the same `JsonQueryLimits` the backend passes to `WithJsonQuery`;
+generate the schema with `JsonQuerySchema.Create(columns, limits)` so the instruction
+block and the runtime can never disagree. A backend that sets `MaxFilterDepth` to `0`
+selects a conservative flat mode: the schema stops advertising `and`/`or` groups
+entirely and the root `filters` array (implicit AND) is the whole filter grammar.
 
 ### 4. Calibration examples
 
@@ -109,15 +121,15 @@ expected JSON output.
 
 ## Calibration Set
 
-Assume the portfolio holdings contract from the README:
+Assume the order summary contract from the README:
 
 - `account_code`: selectable, backend-filtered;
-- `position_date`: selectable/sortable, backend-filtered;
-- `security_id`: all capabilities;
-- `security_name`: select/filter/sort;
-- `sector`: select/filter/group/sort;
-- `market_value`: all capabilities;
-- `weight`: select/filter/sort/aggregate;
+- `order_date`: selectable/sortable, backend-filtered;
+- `order_id`: all capabilities;
+- `product_name`: select/filter/sort;
+- `region`: select/filter/group/sort;
+- `order_total`: all capabilities;
+- `quantity`: select/filter/sort/aggregate;
 - `is_active`: select/filter.
 
 ### Detail retrieval
@@ -125,20 +137,20 @@ Assume the portfolio holdings contract from the README:
 User intent:
 
 ```text
-Show active technology positions worth at least one million, largest first.
+Show active EMEA orders with a total of at least 1,000, largest first.
 ```
 
 Payload:
 
 ```json
 {
-  "select": ["security_id", "security_name", "sector", "market_value", "weight"],
+  "select": ["order_id", "product_name", "region", "order_total", "quantity"],
   "filters": [
     { "col": "is_active", "op": "eq", "value": true },
-    { "col": "sector", "op": "eq", "value": "Technology" },
-    { "col": "market_value", "op": "gte", "value": 1000000 }
+    { "col": "region", "op": "eq", "value": "EMEA" },
+    { "col": "order_total", "op": "gte", "value": 1000 }
   ],
-  "order_by": [{ "col": "market_value", "dir": "desc" }]
+  "order_by": [{ "col": "order_total", "dir": "desc" }]
 }
 ```
 
@@ -149,28 +161,28 @@ Key decision: account and date are absent because the backend already owns them.
 User intent:
 
 ```text
-Return energy positions, or active positions with at least a 2 percent weight.
+Return APAC orders, or active orders with a quantity of at least 100.
 ```
 
 Payload:
 
 ```json
 {
-  "select": ["security_id", "security_name", "sector", "weight", "is_active"],
+  "select": ["order_id", "product_name", "region", "quantity", "is_active"],
   "filters": [
     {
       "or": [
-        { "col": "sector", "op": "eq", "value": "Energy" },
+        { "col": "region", "op": "eq", "value": "APAC" },
         {
           "and": [
             { "col": "is_active", "op": "eq", "value": true },
-            { "col": "weight", "op": "gte", "value": 0.02 }
+            { "col": "quantity", "op": "gte", "value": 100 }
           ]
         }
       ]
     }
   ],
-  "order_by": [{ "col": "weight", "dir": "desc" }]
+  "order_by": [{ "col": "quantity", "dir": "desc" }]
 }
 ```
 
@@ -182,32 +194,32 @@ remains a top-level backend AND.
 User intent:
 
 ```text
-Summarize total market value and non-null security ID count by sector.
+Summarize total order value and non-null order ID count by region.
 ```
 
 Payload:
 
 ```json
 {
-  "group_by": ["sector"],
+  "group_by": ["region"],
   "aggregates": [
-    { "fn": "sum", "col": "market_value" },
-    { "fn": "count", "col": "security_id" }
+    { "fn": "sum", "col": "order_total" },
+    { "fn": "count", "col": "order_id" }
   ],
-  "order_by": [{ "col": "sum_market_value", "dir": "desc" }]
+  "order_by": [{ "col": "sum_order_total", "dir": "desc" }]
 }
 ```
 
 Key decision: summary mode does not use `select`; group fields and aggregate outputs are
-projected automatically. `count(security_id)` is a position count only when the relation
-contract guarantees `security_id` is non-null. `QueryColumns` does not encode nullability.
+projected automatically. `count(order_id)` is an order count only when the relation
+contract guarantees `order_id` is non-null. `QueryColumns` does not encode nullability.
 
 ### Full snapshot
 
 User intent:
 
 ```text
-Return every holding in the portfolio as of March 31, 2025.
+Return every order summary row as of March 31, 2025.
 ```
 
 Model payload:
@@ -216,22 +228,22 @@ Model payload:
 {
   "select": [
     "account_code",
-    "position_date",
-    "security_id",
-    "security_name",
-    "sector",
-    "market_value",
-    "weight"
+    "order_date",
+    "order_id",
+    "product_name",
+    "region",
+    "order_total",
+    "quantity"
   ],
-  "order_by": [{ "col": "market_value", "dir": "desc" }]
+  "order_by": [{ "col": "order_total", "dir": "desc" }]
 }
 ```
 
 Backend action:
 
-1. Resolve the latest available `position_date <= 2025-03-31` under trusted account
+1. Resolve the latest available `order_date <= 2025-03-31` under trusted account
    scope.
-2. Seed the detail query with `position_date = effectiveDate`.
+2. Seed the detail query with `order_date = effectiveDate`.
 3. Apply the model payload.
 4. Optionally count the complete runnable dataset before execution.
 
@@ -247,7 +259,7 @@ Use these trigger phrases to route a model or tool designer to the right rule.
 |---|---|---|
 | "Which fields can I use?" | Generated schema | `QueryColumns` generates the answer. |
 | "Filter by account/tenant/as-of date" | Typed tool argument and seed predicate | Backend scope constrains caller JSON. |
-| "Join holdings to security master" | Database view | View specializes joined data into one relation contract. |
+| "Join orders to product master" | Database view | View specializes joined data into one relation contract. |
 | "Latest available as of" | Resolve date, then exact equality | Date resolution enables a complete snapshot. |
 | "Top N" | JSON `order_by` plus `limit` | Ordering constrains which rows the limit retains. |
 | "How many output rows?" | User aggregate or dataset count | User count answers a data question; dataset count validates execution size. |
@@ -275,6 +287,11 @@ Return model-actionable errors as a small structured object derived from
 was detected at the request root; rebuild the complete payload from the supplied schema
 instead of attempting a local edit.
 
+For `StructuralLimitExceeded`, also forward `JsonQueryException.Detail` as a `detail`
+member — it carries the actual and allowed values (for example
+`101 values exceed the in limit of 100`), which is exactly what the model needs to shrink
+the right part instead of guessing.
+
 Recommended repair routes:
 
 | Error code | Model repair |
@@ -289,6 +306,7 @@ Recommended repair routes:
 | `InvalidOrderTarget` | In summary mode, order by a group output or generated aggregate alias. |
 | `DuplicateReference` | Remove the duplicate canonical field/output. |
 | `InvalidLimit` | Use an integer greater than zero or omit the limit. |
+| `StructuralLimitExceeded` | Reshape smaller, do not retry bigger: the `detail` reports the actual and allowed values for the reported path. Shrink the in-list, flatten or trim filter groups, remove conditions, or lower the limit until the payload fits the advertised bounds. |
 
 Do not send invalid seed, database, timeout, authorization, or connectivity failures back
 to the model as if changing JSON could repair them.
@@ -296,17 +314,17 @@ to the model as if changing JSON could repair them.
 ## Consumer Orchestration
 
 ```csharp
-public async Task<IReadOnlyList<dynamic>> QueryHoldingsAsync(
+public async Task<IReadOnlyList<dynamic>> QueryOrderSummaryAsync(
     string[] accounts,
     DateTime effectiveDate,
     string json,
     CancellationToken cancellationToken)
 {
-    var seed = new Query("reporting.vPortfolioHoldings")
+    var seed = new Query("reporting.vOrderSummary")
         .WhereIn("account_code", accounts)
-        .Where("position_date", effectiveDate);
+        .Where("order_date", effectiveDate);
 
-    var query = seed.WithJsonQuery(json, HoldingsColumns);
+    var query = seed.WithJsonQuery(json, OrderSummaryColumns);
     var compiled = Compiler.Compile(query);
 
     var command = new CommandDefinition(

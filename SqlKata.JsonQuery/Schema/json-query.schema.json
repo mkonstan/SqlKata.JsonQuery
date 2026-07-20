@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SqlKata JSON Query",
+  "description": "Generic wire grammar only. Runtime validation additionally enforces backend-configured structural limits (payload length, filter depth and condition counts, in-list size, limit ceiling); the active values surface in the relation-specific schema from JsonQuerySchema.Create.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

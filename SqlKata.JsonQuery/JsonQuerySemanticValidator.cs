@@ -5,10 +5,17 @@ namespace SqlKata.JsonQuery;
 
 internal static class JsonQuerySemanticValidator
 {
-    internal static ValidatedJsonQuery Validate(JsonQueryRequestDto request, QueryColumns columns)
+    internal static ValidatedJsonQuery Validate(JsonQueryRequestDto request, QueryColumns columns) =>
+        Validate(request, columns, JsonQueryLimits.Default);
+
+    internal static ValidatedJsonQuery Validate(
+        JsonQueryRequestDto request,
+        QueryColumns columns,
+        JsonQueryLimits limits)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(limits);
 
         var mode = request.Aggregates.Count > 0
             ? JsonQueryMode.Aggregate
@@ -22,7 +29,7 @@ internal static class JsonQuerySemanticValidator
         }
 
         var select = ValidateSelect(request.Select, mode, columns);
-        var filters = ValidateFilters(request.Filters, columns);
+        var filters = ValidateFilters(request.Filters, columns, limits);
         var groupBy = ValidateColumnList(
             request.GroupBy,
             "group_by",
@@ -34,6 +41,13 @@ internal static class JsonQuerySemanticValidator
         if (request.Limit is < 1)
         {
             throw Invalid(JsonQueryErrorCode.InvalidLimit, "limit");
+        }
+
+        if (limits.MaxLimit is { } maxLimit && request.Limit > maxLimit)
+        {
+            throw StructuralLimit(
+                "limit",
+                $"limit {request.Limit} exceeds the maximum of {maxLimit}");
         }
 
         return new ValidatedJsonQuery(
@@ -98,13 +112,14 @@ internal static class JsonQuerySemanticValidator
 
     private static IReadOnlyList<ValidatedJsonFilterNode> ValidateFilters(
         IReadOnlyList<JsonQueryFilterNodeDto> requested,
-        QueryColumns columns)
+        QueryColumns columns,
+        JsonQueryLimits limits)
     {
         var filters = new List<ValidatedJsonFilterNode>(requested.Count);
 
         for (var i = 0; i < requested.Count; i++)
         {
-            filters.Add(ValidateFilterNode(requested[i], $"filters[{i}]", columns));
+            filters.Add(ValidateFilterNode(requested[i], $"filters[{i}]", columns, limits));
         }
 
         return filters;
@@ -113,13 +128,15 @@ internal static class JsonQuerySemanticValidator
     private static ValidatedJsonFilterNode ValidateFilterNode(
         JsonQueryFilterNodeDto requested,
         string path,
-        QueryColumns columns)
+        QueryColumns columns,
+        JsonQueryLimits limits)
     {
         if (requested is JsonQueryLogicalFilterDto logical)
         {
             var token = logical.Operator == JsonLogicalOperator.And ? "and" : "or";
             var items = logical.Items
-                .Select((item, index) => ValidateFilterNode(item, $"{path}.{token}[{index}]", columns))
+                .Select((item, index) =>
+                    ValidateFilterNode(item, $"{path}.{token}[{index}]", columns, limits))
                 .ToArray();
             return new ValidatedJsonFilterGroup(logical.Operator, items);
         }
@@ -141,14 +158,15 @@ internal static class JsonQuerySemanticValidator
         return new ValidatedJsonFilter(
             column.Name,
             op,
-            ValidateFilterValues(filter.Value, column.Type, op, $"{path}.value"));
+            ValidateFilterValues(filter.Value, column.Type, op, $"{path}.value", limits));
     }
 
     private static IReadOnlyList<object> ValidateFilterValues(
         JsonElement value,
         QueryColumnType type,
         JsonFilterOperator op,
-        string path)
+        string path,
+        JsonQueryLimits limits)
     {
         switch (JsonQueryRules.ValueShape(op))
         {
@@ -166,7 +184,15 @@ internal static class JsonQuerySemanticValidator
                     throw Invalid(JsonQueryErrorCode.InvalidValue, path);
                 }
 
+                // Raw pre-dedup count, deliberately: see JsonQueryLimits.MaxInValues remarks.
                 var capacity = value.GetArrayLength();
+                if (capacity > limits.MaxInValues)
+                {
+                    throw StructuralLimit(
+                        path,
+                        $"{capacity} values exceed the in limit of {limits.MaxInValues}");
+                }
+
                 var values = new List<object>(capacity);
                 var seen = new HashSet<object>(capacity);
                 foreach (var item in value.EnumerateArray())
@@ -357,4 +383,7 @@ internal static class JsonQuerySemanticValidator
     }
 
     private static JsonQueryException Invalid(JsonQueryErrorCode code, string path) => new(code, path);
+
+    private static JsonQueryException StructuralLimit(string path, string detail) =>
+        new(JsonQueryErrorCode.StructuralLimitExceeded, path, detail);
 }

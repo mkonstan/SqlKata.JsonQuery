@@ -1,3 +1,4 @@
+using System.Text.Json;
 using global::SqlKata;
 using global::SqlKata.Compilers;
 using Xunit;
@@ -325,9 +326,44 @@ public sealed class JsonQueryExtensionsTests
         var seed = new Query("dbo.Holdings");
 
         Assert.Throws<ArgumentNullException>(() => JsonQueryExtensions.WithJsonQuery(null!, "{}", Columns));
-        Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery(null!, Columns));
+        Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery((string)null!, Columns));
         Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery("{}", null!));
+        Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery("{}", Columns, null!));
+        Assert.Throws<ArgumentNullException>(() => seed.WithJsonQuery((JsonDocument)null!, Columns));
     }
+
+    [Fact]
+    public void TwoArgumentOverload_EnforcesDefaultLimits()
+    {
+        // Pins the 0.2.0 behavior change: WithJsonQuery(json, columns) now applies
+        // JsonQueryLimits.Default instead of accepting unbounded structural shape.
+        var seed = new Query("dbo.Holdings");
+
+        var exception = Assert.Throws<JsonQueryException>(
+            () => seed.WithJsonQuery(OversizedInListJson(), Columns));
+
+        Assert.Equal(JsonQueryErrorCode.StructuralLimitExceeded, exception.Code);
+        Assert.Equal("filters[0].value", exception.Path);
+        Assert.NotNull(exception.Detail);
+        Assert.Contains("101", exception.Detail, StringComparison.Ordinal);
+        Assert.Contains("100", exception.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NoneLimits_RestorePriorAcceptance()
+    {
+        var seed = new Query("dbo.Holdings");
+
+        var query = seed.WithJsonQuery(OversizedInListJson(), Columns, JsonQueryLimits.None);
+
+        var compiled = Compiler.Compile(query);
+        Assert.Contains("[Market_Value] IN", compiled.Sql, StringComparison.Ordinal);
+    }
+
+    private static string OversizedInListJson() =>
+        $$"""
+        { "filters": [{ "col": "Market_Value", "op": "in", "value": [{{string.Join(",", Enumerable.Range(0, 101))}}] }] }
+        """;
 
     [Fact]
     public void DatasetCount_WrapsDetailQueryAndDropsIrrelevantOrder()

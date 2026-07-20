@@ -10,17 +10,53 @@ public static class JsonQuerySchema
 {
     /// <summary>
     /// Creates a Draft 2020-12 schema containing the clause-specific fields and operations permitted
-    /// by <paramref name="columns"/>.
+    /// by <paramref name="columns"/>, reflecting <see cref="JsonQueryLimits.Default"/>.
     /// </summary>
     /// <remarks>
-    /// The result guides callers and models; <see cref="JsonQueryExtensions.WithJsonQuery"/> remains
-    /// the runtime validation authority because cross-clause validity depends on the concrete request.
+    /// The result guides callers and models; <see cref="JsonQueryExtensions.WithJsonQuery(global::SqlKata.Query, string, QueryColumns)"/>
+    /// remains the runtime validation authority because cross-clause validity depends on the
+    /// concrete request.
     /// </remarks>
-    public static JsonElement Create(QueryColumns columns)
+    public static JsonElement Create(QueryColumns columns) =>
+        Create(columns, JsonQueryLimits.Default);
+
+    /// <summary>
+    /// Creates a Draft 2020-12 schema containing the clause-specific fields and operations permitted
+    /// by <paramref name="columns"/>, reflecting the supplied <paramref name="limits"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The result guides callers and models; <see cref="JsonQueryExtensions.WithJsonQuery(global::SqlKata.Query, string, QueryColumns, JsonQueryLimits)"/>
+    /// remains the runtime validation authority because cross-clause validity depends on the
+    /// concrete request. Pass the same limits to both so schema and validator cannot disagree.
+    /// </para>
+    /// <para>
+    /// Condition-count and in-list bounds surface as <c>maxItems</c>; the limit ceiling as
+    /// <c>limit.maximum</c>. Group nesting depth is description-only — JSON Schema cannot count
+    /// leaves across a recursive tree, so the per-array <c>maxItems</c> is an over-approximation
+    /// and the exact rule lives in the <c>filter_node</c> description. At
+    /// <see cref="JsonQueryLimits.MaxFilterDepth"/> 0 the group grammar is omitted entirely,
+    /// because the schema must never advertise grammar the validator rejects.
+    /// </para>
+    /// </remarks>
+    public static JsonElement Create(QueryColumns columns, JsonQueryLimits limits)
     {
         ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(limits);
 
         var hasFilterColumns = columns.Ordered.Any(column => column.Allows(QueryCapability.Filter));
+
+        var definitions = new JsonObject
+        {
+            ["filter"] = CreateFilterDefinition(columns, limits),
+            ["filter_node"] = CreateFilterNodeDefinition(limits),
+        };
+
+        if (limits.MaxFilterDepth > 0)
+        {
+            definitions["and_group"] = CreateLogicalGroupDefinition("and", limits);
+            definitions["or_group"] = CreateLogicalGroupDefinition("or", limits);
+        }
 
         var schema = new JsonObject
         {
@@ -32,7 +68,7 @@ public static class JsonQuerySchema
             ["properties"] = new JsonObject
             {
                 ["select"] = CreateColumnArray(columns, QueryCapability.Select),
-                ["filters"] = CreateFilterArray(hasFilterColumns),
+                ["filters"] = CreateFilterArray(hasFilterColumns, limits),
                 ["group_by"] = CreateColumnArray(columns, QueryCapability.Group),
                 ["aggregates"] = CreateAggregateArray(columns),
                 ["order_by"] = CreateOrderArray(columns),
@@ -40,16 +76,10 @@ public static class JsonQuerySchema
                 {
                     ["type"] = "integer",
                     ["minimum"] = 1,
-                    ["maximum"] = int.MaxValue,
+                    ["maximum"] = limits.MaxLimit ?? int.MaxValue,
                 },
             },
-            ["$defs"] = new JsonObject
-            {
-                ["filter"] = CreateFilterDefinition(columns),
-                ["filter_node"] = CreateFilterNodeDefinition(),
-                ["and_group"] = CreateLogicalGroupDefinition("and"),
-                ["or_group"] = CreateLogicalGroupDefinition("or"),
-            },
+            ["$defs"] = definitions,
         };
 
         return JsonSerializer.SerializeToElement(schema);
@@ -75,7 +105,7 @@ public static class JsonQuerySchema
         return schema;
     }
 
-    private static JsonObject CreateFilterArray(bool enabled)
+    private static JsonObject CreateFilterArray(bool enabled, JsonQueryLimits limits)
     {
         var schema = new JsonObject
         {
@@ -85,15 +115,12 @@ public static class JsonQuerySchema
                 : JsonValue.Create(false),
         };
 
-        if (!enabled)
-        {
-            schema["maxItems"] = 0;
-        }
+        schema["maxItems"] = enabled ? limits.MaxFilterConditions : 0;
 
         return schema;
     }
 
-    private static JsonNode CreateFilterDefinition(QueryColumns columns)
+    private static JsonNode CreateFilterDefinition(QueryColumns columns, JsonQueryLimits limits)
     {
         var branches = new JsonArray();
         foreach (var type in Enum.GetValues<QueryColumnType>())
@@ -101,7 +128,7 @@ public static class JsonQuerySchema
             var names = ColumnNames(columns, QueryCapability.Filter, type);
             if (names.Length > 0)
             {
-                branches.Add(CreateFilterBranch(type, names));
+                branches.Add(CreateFilterBranch(type, names, limits));
             }
         }
 
@@ -110,17 +137,36 @@ public static class JsonQuerySchema
             : new JsonObject { ["oneOf"] = branches };
     }
 
-    private static JsonObject CreateFilterNodeDefinition() => new()
+    private static JsonObject CreateFilterNodeDefinition(JsonQueryLimits limits)
     {
-        ["oneOf"] = new JsonArray
+        // JSON Schema cannot count leaves across the recursive tree, so the exact condition
+        // rule lives here as prose; per-array maxItems values are over-approximations.
+        if (limits.MaxFilterDepth == 0)
         {
-            CreateReference("filter"),
-            CreateReference("and_group"),
-            CreateReference("or_group"),
-        },
-    };
+            return new JsonObject
+            {
+                ["description"] =
+                    $"One filter condition; at most {limits.MaxFilterConditions} conditions total. "
+                    + "Logical and/or groups are not accepted.",
+                ["$ref"] = "#/$defs/filter",
+            };
+        }
 
-    private static JsonObject CreateLogicalGroupDefinition(string token) => new()
+        return new JsonObject
+        {
+            ["description"] =
+                $"At most {limits.MaxFilterConditions} conditions total across all groups; "
+                + $"groups nest at most {limits.MaxFilterDepth} levels.",
+            ["oneOf"] = new JsonArray
+            {
+                CreateReference("filter"),
+                CreateReference("and_group"),
+                CreateReference("or_group"),
+            },
+        };
+    }
+
+    private static JsonObject CreateLogicalGroupDefinition(string token, JsonQueryLimits limits) => new()
     {
         ["type"] = "object",
         ["additionalProperties"] = false,
@@ -131,6 +177,7 @@ public static class JsonQuerySchema
             {
                 ["type"] = "array",
                 ["minItems"] = 1,
+                ["maxItems"] = limits.MaxFilterConditions,
                 ["items"] = CreateReference("filter_node"),
             },
         },
@@ -141,7 +188,10 @@ public static class JsonQuerySchema
         ["$ref"] = $"#/$defs/{definition}",
     };
 
-    private static JsonObject CreateFilterBranch(QueryColumnType type, IReadOnlyList<string> names)
+    private static JsonObject CreateFilterBranch(
+        QueryColumnType type,
+        IReadOnlyList<string> names,
+        JsonQueryLimits limits)
     {
         var operators = JsonQueryRules.OperatorsFor(type);
         var noValueOperators = JsonQueryRules.OperatorsFor(type, JsonFilterValueShape.None);
@@ -158,6 +208,7 @@ public static class JsonQuerySchema
                 {
                     ["type"] = "array",
                     ["minItems"] = 1,
+                    ["maxItems"] = limits.MaxInValues,
                     ["items"] = CreateScalarSchema(type),
                 },
                 required: true),

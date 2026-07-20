@@ -5,6 +5,14 @@ namespace SqlKata.JsonQuery;
 
 internal static class JsonQueryDeserializer
 {
+    // Hard cap for the duplicate-property scan's recursion, mirroring System.Text.Json's
+    // default parse MaxDepth of 64. The string path is bounded by that parse guard, but a
+    // caller-supplied JsonElement may have been parsed with a raised MaxDepth — and the scan
+    // runs before ParseFilterNode and walks every subtree, so it is the element path's real
+    // stack-overflow vector. Exceeding the cap reports InvalidJson at $, byte-for-byte parity
+    // with what the string path does when the parser's own guard fires. Not configurable.
+    private const int MaxDocumentDepth = 64;
+
     private static readonly JsonSerializerOptions Options = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -12,22 +20,54 @@ internal static class JsonQueryDeserializer
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
-    internal static JsonQueryRequestDto Deserialize(string json)
+    internal static JsonQueryRequestDto Deserialize(string json) =>
+        Deserialize(json, JsonQueryLimits.Default);
+
+    internal static JsonQueryRequestDto Deserialize(string json, JsonQueryLimits limits)
     {
         ArgumentNullException.ThrowIfNull(json);
+        ArgumentNullException.ThrowIfNull(limits);
 
         if (string.IsNullOrWhiteSpace(json))
         {
             throw InvalidJson();
         }
 
-        JsonQueryWireRequestDto request;
+        if (json.Length > limits.MaxJsonLength)
+        {
+            throw StructuralLimit(
+                "$",
+                $"{json.Length} characters exceed the payload limit of {limits.MaxJsonLength}");
+        }
+
         try
         {
             using var document = JsonDocument.Parse(json);
-            RejectDuplicateProperties(document.RootElement, string.Empty);
+            return Deserialize(document.RootElement, limits);
+        }
+        catch (JsonException)
+        {
+            throw InvalidJson();
+        }
+    }
 
-            request = JsonSerializer.Deserialize<JsonQueryWireRequestDto>(document, Options)
+    internal static JsonQueryRequestDto Deserialize(JsonElement json, JsonQueryLimits limits)
+    {
+        ArgumentNullException.ThrowIfNull(limits);
+
+        // Covers default(JsonElement) (ValueKind Undefined) and every non-object root,
+        // matching the string path where such roots surface as InvalidJson at $.
+        if (json.ValueKind != JsonValueKind.Object)
+        {
+            throw InvalidJson();
+        }
+
+        RejectDuplicateProperties(json, string.Empty, depth: 0);
+
+        JsonQueryWireRequestDto request;
+        try
+        {
+            request = JsonSerializer.Deserialize<JsonQueryWireRequestDto>(json, Options)
                 ?? throw InvalidJson();
         }
         catch (JsonException)
@@ -35,10 +75,12 @@ internal static class JsonQueryDeserializer
             throw InvalidJson();
         }
 
-        return ParseRequest(request);
+        return ParseRequest(request, limits);
     }
 
-    private static JsonQueryRequestDto ParseRequest(JsonQueryWireRequestDto request)
+    private static JsonQueryRequestDto ParseRequest(
+        JsonQueryWireRequestDto request,
+        JsonQueryLimits limits)
     {
         RequireList(request.Select, "select");
         RequireList(request.GroupBy, "group_by");
@@ -48,9 +90,17 @@ internal static class JsonQueryDeserializer
             throw InvalidStructure("filters");
         }
 
-        var filters = request.Filters
-            .Select((filter, index) => ParseFilterNode(filter, $"filters[{index}]"))
-            .ToArray();
+        var conditionCount = 0;
+        var filters = new JsonQueryFilterNodeDto[request.Filters.Count];
+        for (var i = 0; i < request.Filters.Count; i++)
+        {
+            filters[i] = ParseFilterNode(
+                request.Filters[i],
+                $"filters[{i}]",
+                depth: 0,
+                limits,
+                ref conditionCount);
+        }
 
         if (request.Aggregates is null)
         {
@@ -95,7 +145,12 @@ internal static class JsonQueryDeserializer
             request.Limit);
     }
 
-    private static JsonQueryFilterNodeDto ParseFilterNode(JsonElement element, string path)
+    private static JsonQueryFilterNodeDto ParseFilterNode(
+        JsonElement element,
+        string path,
+        int depth,
+        JsonQueryLimits limits,
+        ref int conditionCount)
     {
         if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
         {
@@ -121,6 +176,13 @@ internal static class JsonQueryDeserializer
             var itemsElement = hasAnd ? andItems : orItems;
             var itemsPath = $"{path}.{token}";
 
+            if (depth >= limits.MaxFilterDepth)
+            {
+                throw StructuralLimit(
+                    itemsPath,
+                    $"filter group nesting depth {depth + 1} exceeds the limit of {limits.MaxFilterDepth}");
+            }
+
             foreach (var property in element.EnumerateObject())
             {
                 if (property.Name != token)
@@ -134,12 +196,28 @@ internal static class JsonQueryDeserializer
                 throw InvalidStructure(itemsPath);
             }
 
-            var items = itemsElement
-                .EnumerateArray()
-                .Select((item, index) => ParseFilterNode(item, $"{itemsPath}[{index}]"))
-                .ToArray();
+            var items = new JsonQueryFilterNodeDto[itemsElement.GetArrayLength()];
+            var index = 0;
+            foreach (var item in itemsElement.EnumerateArray())
+            {
+                items[index] = ParseFilterNode(
+                    item,
+                    $"{itemsPath}[{index}]",
+                    depth + 1,
+                    limits,
+                    ref conditionCount);
+                index++;
+            }
 
             return new JsonQueryLogicalFilterDto(op, items);
+        }
+
+        conditionCount++;
+        if (conditionCount > limits.MaxFilterConditions)
+        {
+            throw StructuralLimit(
+                path,
+                $"{conditionCount} filter conditions exceed the limit of {limits.MaxFilterConditions}");
         }
 
         foreach (var property in element.EnumerateObject())
@@ -211,8 +289,13 @@ internal static class JsonQueryDeserializer
         return value.GetString()!;
     }
 
-    private static void RejectDuplicateProperties(JsonElement element, string path)
+    private static void RejectDuplicateProperties(JsonElement element, string path, int depth)
     {
+        if (depth > MaxDocumentDepth)
+        {
+            throw InvalidJson();
+        }
+
         if (element.ValueKind == JsonValueKind.Object)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
@@ -226,7 +309,7 @@ internal static class JsonQueryDeserializer
                     throw InvalidJson(propertyPath);
                 }
 
-                RejectDuplicateProperties(property.Value, propertyPath);
+                RejectDuplicateProperties(property.Value, propertyPath, depth + 1);
             }
 
             return;
@@ -240,7 +323,7 @@ internal static class JsonQueryDeserializer
         var index = 0;
         foreach (var item in element.EnumerateArray())
         {
-            RejectDuplicateProperties(item, $"{path}[{index}]");
+            RejectDuplicateProperties(item, $"{path}[{index}]", depth + 1);
             index++;
         }
     }
@@ -282,4 +365,7 @@ internal static class JsonQueryDeserializer
 
     private static JsonQueryException InvalidStructure(string path) =>
         new(JsonQueryErrorCode.InvalidStructure, path);
+
+    private static JsonQueryException StructuralLimit(string path, string detail) =>
+        new(JsonQueryErrorCode.StructuralLimitExceeded, path, detail);
 }
