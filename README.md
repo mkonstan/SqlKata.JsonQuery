@@ -49,17 +49,11 @@ schema.
 
 ## Installation
 
-Until the first package release, reference the project from source:
-
-```xml
-<ProjectReference Include="path/to/SqlKata.JsonQuery/SqlKata.JsonQuery.csproj" />
-```
-
-After package publication, the intended package command is:
-
 ```powershell
 dotnet add package SqlKata.JsonQuery
 ```
+
+The package targets `net8.0` and `net10.0` (the `net10.0` target was added in 0.3.0).
 
 Execution libraries such as Dapper and database providers are consumer dependencies,
 not dependencies of `SqlKata.JsonQuery`.
